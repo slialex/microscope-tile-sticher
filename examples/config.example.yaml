@@ -1,0 +1,9 @@
+# Reference values for the equivalent CLI flags. This file is not read by the CLI.
+registration_max_dim: 400
+retry_max_dim: 800
+preview_max_dim: 4000
+max_inferred_fraction: 0.20
+max_consecutive_inferred: 2
+high_precision: true
+compression: jpeg
+quality: 90
