@@ -119,6 +119,7 @@ dist/
 *.egg-info/
 .venv*/
 venv/
+.worktrees/
 
 data/
 raw/
