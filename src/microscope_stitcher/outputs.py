@@ -100,7 +100,26 @@ def build_positions_table(
     return table.loc[:, POSITION_COLUMNS]
 
 
-def validate_positions_table(table: pd.DataFrame, expected_paths=None) -> None:
+def resolve_source(base_dir: Path, relative_path: str) -> Path:
+    """Resolve one recorded source path without allowing directory traversal."""
+
+    base = Path(base_dir).resolve()
+    source = (base / relative_path).resolve()
+    try:
+        source.relative_to(base)
+    except ValueError as error:
+        raise ValueError(
+            f"Source path resolves outside dataset: {relative_path}"
+        ) from error
+    return source
+
+
+def validate_positions_table(
+    table: pd.DataFrame,
+    expected_paths=None,
+    *,
+    base_dir: Path | None = None,
+) -> None:
     missing = set(POSITION_COLUMNS).difference(table.columns)
     if missing:
         raise ValueError(f"position table missing columns: {sorted(missing)}")
@@ -108,6 +127,9 @@ def validate_positions_table(table: pd.DataFrame, expected_paths=None) -> None:
         raise ValueError("position table contains duplicate source paths")
     if expected_paths is not None and set(table["relative_path"]) != set(expected_paths):
         raise ValueError("position table paths do not match discovered source images")
+    if base_dir is not None:
+        for relative_path in table["relative_path"]:
+            resolve_source(base_dir, str(relative_path))
     numeric = [
         "segment_local_x", "segment_local_y", "segment_global_x",
         "segment_global_y", "x", "y", "width", "height",
@@ -246,3 +268,105 @@ def atomic_write_text(text: str, path: Path) -> None:
     finally:
         if temporary.exists():
             temporary.unlink()
+
+
+def _ensure_output_outside_source_rows(base_dir: Path, output_path: Path) -> None:
+    target = output_path.resolve()
+    for row_dir in base_dir.resolve().iterdir():
+        if not row_dir.is_dir():
+            continue
+        name = row_dir.name
+        if len(name) < 2 or name[0].upper() != "R" or not name[1:].isdigit():
+            continue
+        try:
+            target.relative_to(row_dir.resolve())
+        except ValueError:
+            continue
+        raise ValueError(
+            f"Output must not be inside a source row directory: {target}"
+        )
+
+
+def export_bigtiff(
+    base_dir: Path,
+    table: pd.DataFrame,
+    output_path: Path,
+    *,
+    confirm_preview: bool,
+    compression: str = "jpeg",
+    quality: int = 90,
+    force: bool = False,
+) -> tuple[int, int]:
+    """Stream reviewed coordinates into a tiled pyramidal BigTIFF."""
+
+    if not confirm_preview:
+        raise ValueError(
+            "Refusing export until --confirm-preview is supplied"
+        )
+    if compression not in {"jpeg", "deflate", "zstd"}:
+        raise ValueError(f"Unsupported TIFF compression: {compression}")
+    if not 1 <= quality <= 100:
+        raise ValueError("JPEG quality must be between 1 and 100")
+
+    base_dir = Path(base_dir).resolve()
+    output_path = Path(output_path).resolve()
+    validate_positions_table(table, base_dir=base_dir)
+    _ensure_output_outside_source_rows(base_dir, output_path)
+    ensure_replaceable(output_path, force=force)
+
+    import pyvips
+
+    width = int((table["x"] + table["width"]).max())
+    height = int((table["y"] + table["height"]).max())
+    canvas = pyvips.Image.black(width, height, bands=3).copy(
+        interpretation="srgb"
+    )
+
+    for row in tqdm(
+        table.itertuples(index=False),
+        total=len(table),
+        desc="Building pyvips pipeline",
+        unit="tile",
+    ):
+        source = resolve_source(base_dir, row.relative_path)
+        if not source.is_file():
+            raise ValueError(f"Missing source image: {row.relative_path}")
+        tile = pyvips.Image.new_from_file(str(source), access="sequential")
+        if (tile.width, tile.height) != (int(row.width), int(row.height)):
+            raise ValueError(f"Source dimensions changed: {row.relative_path}")
+        if tile.bands == 1:
+            tile = tile.bandjoin([tile, tile])
+        elif tile.bands == 2:
+            mono = tile.extract_band(0)
+            tile = mono.bandjoin([mono, mono])
+        elif tile.bands > 3:
+            tile = tile.extract_band(0, n=3)
+        canvas = canvas.insert(tile, int(row.x), int(row.y), expand=False)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = _temporary_sibling(output_path).with_suffix(output_path.suffix)
+    options = {
+        "tile": True,
+        "tile_width": 256,
+        "tile_height": 256,
+        "pyramid": True,
+        "bigtiff": True,
+        "subifd": True,
+        "compression": compression,
+    }
+    if compression == "jpeg":
+        options["Q"] = quality
+
+    try:
+        with tqdm(
+            total=1,
+            desc="Writing pyramidal BigTIFF",
+            unit="file",
+        ) as progress:
+            canvas.tiffsave(str(temporary), **options)
+            progress.update(1)
+        temporary.replace(output_path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return width, height
