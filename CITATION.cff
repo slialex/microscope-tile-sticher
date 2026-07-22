@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using this metadata."
+title: microscope-tile-stitcher
+type: software
+version: 0.1.0
+date-released: 2026-07-22
+authors:
+  - name: microscope-tile-stitcher contributors
+license: MIT
