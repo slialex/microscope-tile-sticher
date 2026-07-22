@@ -42,6 +42,10 @@ class GraphOptions:
 def validate_graph_options(options: GraphOptions) -> None:
     if options.registration_max_dim < 16 or options.retry_max_dim < 16:
         raise ValueError("graph registration dimensions must be at least 16")
+    if options.retry_max_dim < options.registration_max_dim:
+        raise ValueError(
+            "graph retry dimension must be at least the initial dimension"
+        )
     if not 0 <= options.max_inferred_fraction <= 1:
         raise ValueError("graph maximum inferred fraction must be in [0, 1]")
     if options.max_consecutive_inferred < 0:

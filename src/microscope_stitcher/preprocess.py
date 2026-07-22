@@ -165,3 +165,12 @@ def load_prepared_tiles(
         source_width=source_width,
         source_height=source_height,
     )
+
+
+def load_prepared_tile(record, max_dimension: int) -> PreparedTile:
+    """Read and prepare one tile for a lazy higher-resolution retry."""
+
+    image = cv2.imread(str(record.path), cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError(f"Cannot read image: {record.path}")
+    return prepare_array(image, max_dimension)

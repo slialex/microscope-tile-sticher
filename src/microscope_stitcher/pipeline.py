@@ -38,7 +38,7 @@ from .outputs import (
     validate_final_row_order,
     validate_positions_table,
 )
-from .preprocess import load_prepared_tiles
+from .preprocess import load_prepared_tile, load_prepared_tiles
 from .segments import build_row_segments, fuse_pair_evidence
 from .solver import solve_segment_graph
 
@@ -100,6 +100,68 @@ def _match_pair(first, second, *, direction, width, height, options, cross_row):
         match_phase_translation(first, second, options=options),
     ]
     return tuple(_verified(value, first, second) for value in results)
+
+
+def _match_pair_with_retry(
+    first_record,
+    second_record,
+    prepared,
+    retry_cache,
+    *,
+    direction,
+    width,
+    height,
+    options,
+    cross_row,
+):
+    """Retry a rejected pair lazily at the requested higher resolution."""
+
+    first = prepared[first_record.relative_path]
+    second = prepared[second_record.relative_path]
+    evidence = _match_pair(
+        first,
+        second,
+        direction=direction,
+        width=width,
+        height=height,
+        options=options,
+        cross_row=cross_row,
+    )
+    decision = fuse_pair_evidence(
+        evidence, (first.information, second.information), options
+    )
+    attempts = [("initial", evidence, decision)]
+    should_retry = bool(
+        options.high_precision
+        and options.retry_max_dim > options.registration_max_dim
+        and not decision.accepted
+    )
+    if not should_retry:
+        return decision, attempts
+
+    for record in (first_record, second_record):
+        if record.relative_path not in retry_cache:
+            retry_cache[record.relative_path] = load_prepared_tile(
+                record, options.retry_max_dim
+            )
+    retry_first = retry_cache[first_record.relative_path]
+    retry_second = retry_cache[second_record.relative_path]
+    retry_evidence = _match_pair(
+        retry_first,
+        retry_second,
+        direction=direction,
+        width=width,
+        height=height,
+        options=options,
+        cross_row=cross_row,
+    )
+    retry_decision = fuse_pair_evidence(
+        retry_evidence,
+        (retry_first.information, retry_second.information),
+        options,
+    )
+    attempts.append(("retry", retry_evidence, retry_decision))
+    return retry_decision, attempts
 
 
 def _evidence_row(stage, first_path, second_path, evidence, decision=None):
@@ -175,6 +237,7 @@ def run_stitch(args) -> int:
         record.relative_path: tile
         for record, tile in zip(batch.records, batch.tiles)
     }
+    retry_cache = {}
     by_row = defaultdict(list)
     for record in records:
         by_row[record.row].append(record)
@@ -189,24 +252,28 @@ def run_stitch(args) -> int:
             direction = 1 if row % 2 == 0 else -1
             decisions = []
             for first_record, second_record in zip(row_records, row_records[1:]):
-                first = prepared[first_record.relative_path]
-                second = prepared[second_record.relative_path]
-                evidence = _match_pair(
-                    first, second, direction=direction,
+                decision, attempts = _match_pair_with_retry(
+                    first_record,
+                    second_record,
+                    prepared,
+                    retry_cache,
+                    direction=direction,
                     width=batch.source_width, height=batch.source_height,
                     options=options, cross_row=False,
                 )
-                decision = fuse_pair_evidence(
-                    evidence, (first.information, second.information), options
-                )
                 decisions.append(decision)
-                pair_diagnostics.extend(
-                    _evidence_row(
-                        "row", first_record.relative_path,
-                        second_record.relative_path, value, decision,
+                for attempt, evidence, attempt_decision in attempts:
+                    stage = "row" if attempt == "initial" else "row_retry"
+                    pair_diagnostics.extend(
+                        _evidence_row(
+                            stage,
+                            first_record.relative_path,
+                            second_record.relative_path,
+                            value,
+                            attempt_decision,
+                        )
+                        for value in evidence
                     )
-                    for value in evidence
-                )
                 progress.update()
             segments, links = build_row_segments(row_records, decisions, options)
             all_segments.extend(segments)
@@ -251,25 +318,30 @@ def run_stitch(args) -> int:
     for upper, lower in tqdm(
         cross_candidates, desc="Registering cross-row pairs", unit="pair"
     ):
-        first = prepared[upper.relative_path]
-        second = prepared[lower.relative_path]
-        evidence = _match_pair(
-            first, second, direction=0,
+        decision, attempts = _match_pair_with_retry(
+            upper,
+            lower,
+            prepared,
+            retry_cache,
+            direction=0,
             width=batch.source_width, height=batch.source_height,
             options=options, cross_row=True,
         )
-        decision = fuse_pair_evidence(
-            evidence, (first.information, second.information), options
-        )
-        cross_diagnostics.extend(
-            _evidence_row(
-                "cross_row", upper.relative_path, lower.relative_path,
-                value, decision,
+        for attempt, evidence, attempt_decision in attempts:
+            stage = "cross_row" if attempt == "initial" else "cross_row_retry"
+            cross_diagnostics.extend(
+                _evidence_row(
+                    stage,
+                    upper.relative_path,
+                    lower.relative_path,
+                    value,
+                    attempt_decision,
+                )
+                for value in evidence
             )
-            for value in evidence
-        )
         if not decision.accepted or decision.translation is None:
             continue
+        evidence = attempts[-1][1]
         cross_tile_translations.append(decision.translation)
         upper_segment = segment_by_path[upper.relative_path]
         lower_segment = segment_by_path[lower.relative_path]
@@ -456,6 +528,7 @@ def run_stitch(args) -> int:
         f"blank_acquisition_gap_links: {acquisition_gaps}",
         f"inferred_acquisition_scaffold_edges: {len(scaffold_edges)}",
         f"recorded_gaps: {len(gaps)}",
+        f"high_resolution_retry_tiles_loaded: {len(retry_cache)}",
         f"elapsed_seconds: {elapsed:.2f}",
         "rotation: 0 for every tile",
         "preview masking only; source and BigTIFF pixels are unchanged",

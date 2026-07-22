@@ -35,6 +35,14 @@ class GraphModelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inferred fraction"):
             validate_graph_options(GraphOptions(max_inferred_fraction=1.1))
 
+    def test_retry_dimension_cannot_be_smaller_than_initial_dimension(self):
+        from microscope_stitcher.models import GraphOptions, validate_graph_options
+
+        with self.assertRaisesRegex(ValueError, "retry.*initial"):
+            validate_graph_options(
+                GraphOptions(registration_max_dim=800, retry_max_dim=400)
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

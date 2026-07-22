@@ -46,4 +46,6 @@ def test_synthetic_snake_stitch_is_complete_and_read_only(tmp_path):
     assert (output / "preview_labels.jpg").stat().st_size > 0
     gaps = pd.read_csv(output / "gaps.csv")
     assert not gaps.empty
+    pair_matches = pd.read_csv(output / "pair_matches.csv")
+    assert "row_retry" in set(pair_matches["stage"])
     assert {path: _hash(path) for path in sources} == before

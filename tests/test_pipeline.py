@@ -1,4 +1,6 @@
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -54,3 +56,92 @@ def test_non_row_directory_starting_with_r_is_allowed(tmp_path):
     reports = base / "reports"
 
     validate_output_scope(base, reports)
+
+
+def test_failed_initial_match_retries_at_requested_resolution(monkeypatch):
+    import microscope_stitcher.pipeline as pipeline
+    from microscope_stitcher.models import GraphOptions
+
+    records = [
+        SimpleNamespace(relative_path="R01/tile_001.jpg"),
+        SimpleNamespace(relative_path="R01/tile_002.jpg"),
+    ]
+    initial = {
+        records[0].relative_path: SimpleNamespace(information="initial-a"),
+        records[1].relative_path: SimpleNamespace(information="initial-b"),
+    }
+    initial_evidence = (object(),)
+    retry_evidence = (object(),)
+    initial_decision = SimpleNamespace(accepted=False)
+    retry_decision = SimpleNamespace(accepted=True)
+    prepared_retries = iter(
+        [
+            SimpleNamespace(information="retry-a"),
+            SimpleNamespace(information="retry-b"),
+        ]
+    )
+    match = monkeypatch.setattr
+    match(pipeline, "_match_pair", mock.Mock(
+        side_effect=[initial_evidence, retry_evidence]
+    ))
+    match(pipeline, "fuse_pair_evidence", mock.Mock(
+        side_effect=[initial_decision, retry_decision]
+    ))
+    loader = mock.Mock(
+        side_effect=lambda record, maximum: next(prepared_retries)
+    )
+    match(pipeline, "load_prepared_tile", loader)
+
+    decision, attempts = pipeline._match_pair_with_retry(
+        records[0],
+        records[1],
+        initial,
+        {},
+        direction=1,
+        width=1000,
+        height=800,
+        options=GraphOptions(registration_max_dim=400, retry_max_dim=800),
+        cross_row=False,
+    )
+
+    assert decision is retry_decision
+    assert [attempt[0] for attempt in attempts] == ["initial", "retry"]
+    assert loader.call_count == 2
+    assert {call.args[1] for call in loader.call_args_list} == {800}
+
+
+def test_disabled_high_precision_does_not_load_retry_tiles(monkeypatch):
+    import microscope_stitcher.pipeline as pipeline
+    from microscope_stitcher.models import GraphOptions
+
+    records = [
+        SimpleNamespace(relative_path="R01/tile_001.jpg"),
+        SimpleNamespace(relative_path="R01/tile_002.jpg"),
+    ]
+    initial = {
+        records[0].relative_path: SimpleNamespace(information="initial-a"),
+        records[1].relative_path: SimpleNamespace(information="initial-b"),
+    }
+    rejected = SimpleNamespace(accepted=False)
+    monkeypatch.setattr(pipeline, "_match_pair", lambda *args, **kwargs: (object(),))
+    monkeypatch.setattr(
+        pipeline, "fuse_pair_evidence", lambda *args, **kwargs: rejected
+    )
+    loader = mock.Mock()
+    monkeypatch.setattr(pipeline, "load_prepared_tile", loader)
+
+    decision, attempts = pipeline._match_pair_with_retry(
+        records[0],
+        records[1],
+        initial,
+        {},
+        direction=1,
+        width=1000,
+        height=800,
+        options=GraphOptions(high_precision=False),
+        cross_row=False,
+    )
+
+    assert decision is rejected
+    assert [attempt[0] for attempt in attempts] == ["initial"]
+    loader.assert_not_called()
