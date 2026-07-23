@@ -19,6 +19,11 @@ Row_graph/
 *.log
 system_status_*.txt
 *.nd2
+*.czi
+*.jpg
+*.jpeg
+*.png
+*.bmp
 *.tif
 *.tiff
 
